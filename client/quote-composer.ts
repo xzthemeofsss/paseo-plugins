@@ -65,7 +65,8 @@ export function installQuoteComposer(options: { owner: InstallationOwner; discov
   const hidden = new Set<HTMLElement>();
   const projections = new Map<HTMLTextAreaElement, Projection>();
   const styles = document.createElement("style");
-  styles.textContent = `[data-paseo-quote-hidden="${marker}"]{display:none!important}`;
+  styles.textContent = `[data-paseo-quote-hidden="${marker}"]{display:none!important}`
+    + `[data-testid="attachment-line"]>[aria-hidden="true"]{width:max-content!important;max-width:none!important}`;
   document.head.append(styles);
   let host: DraftHost | null = null;
   let unsubscribe = () => {};
@@ -428,8 +429,22 @@ export function installQuoteComposer(options: { owner: InstallationOwner; discov
         + Number(frame.matches('[data-testid$="-attachment-pill"]'));
       if (frame.parentElement === tray && count === 1) hidden.add(frame);
     }
+    const draft = host?.read(scopeOf(projection.binding));
+    const allQuotes = !!draft && entries.length > 0 && draft.attachments.length === entries.length;
     for (const tray of root.querySelectorAll('[data-testid="composer-attachment-tray"]')) {
-      if (tray instanceof HTMLElement && tray.children.length > 0 && Array.from(tray.children).every((child) => child instanceof HTMLElement && hidden.has(child))) hidden.add(tray);
+      if (!(tray instanceof HTMLElement)) continue;
+      if (tray.children.length > 0 && Array.from(tray.children).every((child) => child instanceof HTMLElement && hidden.has(child))) {
+        hidden.add(tray);
+        continue;
+      }
+      if (!allQuotes) continue;
+      const line = tray.querySelector('[data-testid="attachment-line"]');
+      const chips = line?.firstElementChild;
+      if (!(chips instanceof HTMLElement) || chips.children.length !== entries.length) continue;
+      const rendered = Array.from(chips.children);
+      if (entries.every((entry) => rendered.filter((chip) => chip.textContent?.includes(entry.item.identifier)).length === 1)) {
+        hidden.add(tray);
+      }
     }
   };
   function paneBounds(binding: DraftBinding) {
