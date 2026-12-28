@@ -32,6 +32,7 @@ const CAPABILITIES = {
   opener: { opener: ["openWorkspaceTargetAtLocation", "openWorkspaceTargetBeside"] },
   editor: { editor: ["EditorView", "Decoration", "ViewPlugin"] },
   diff: { diff: ["DiffSurface"], diffSelection: ["orderedSelection", "selectedSourceText", "selectCellSource"] },
+  changes: { changes: ["ChangesSurface", "resolveDiffLayout", "DiffModeMenu"] },
 };
 function field(value: unknown, key: string): unknown { return value !== null && (typeof value === "object" || typeof value === "function") ? Reflect.get(value, key) : undefined; }
 function functions(value: unknown, names: string[]) { return z.record(z.string(), callable).parse(Object.fromEntries(names.map((name) => [name, field(value, name)]))); }
@@ -296,11 +297,22 @@ export function createSourceHost(requireModule: (id: number) => unknown, source:
     });
   };
 
-  const terminalIds = () => resolveSemanticModuleIds(source, {
-    terminalComponent: ["data-terminal-scrollbar-root", "onRendererReadyChange", "useDOMImperativeHandle"],
-    terminalRuntime: ["TerminalEmulatorRuntime", "createTerminalResizeEvent", "encodeTerminalOutput", "window.__paseoTerminal"],
-    terminalPane: ["TerminalPane=function", "getWorkspaceTerminalSession", "onOpenWorkspaceFile", "terminal-surface"],
-  });
+  let resolvedTerminalIds: Record<string, number> | Error | null = null;
+  const terminalIds = (): Record<string, number> => {
+    if (!resolvedTerminalIds) {
+      try {
+        resolvedTerminalIds = resolveSemanticModuleIds(source, {
+          terminalComponent: ["data-terminal-scrollbar-root", "onRendererReadyChange", "useDOMImperativeHandle"],
+          terminalRuntime: ["TerminalEmulatorRuntime", "createTerminalResizeEvent", "encodeTerminalOutput", "window.__paseoTerminal"],
+          terminalPane: ["TerminalPane=function", "terminal-surface", "onRendererReadyChange"],
+        });
+      } catch (error) {
+        resolvedTerminalIds = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    if (resolvedTerminalIds instanceof Error) throw resolvedTerminalIds;
+    return resolvedTerminalIds;
+  };
   interface Terminal {
     element: HTMLElement; cols: number; rows: number;
     getSelection(): string; hasSelection(): boolean; getSelectionPosition(): z.infer<typeof terminalPositionSchema> | undefined;
@@ -439,7 +451,7 @@ export function createSourceHost(requireModule: (id: number) => unknown, source:
       if (captured.context.target.kind !== "commit_diff") throw new Error("无法验证 Diff 提交来源。");
       revision = { kind: "commit", sha: nonempty.parse(field(captured.context.target, "sha")) };
     } else {
-      const changesIds = resolveModuleIds(source, { changes: ["ChangesSurface", "resolveDiffLayout", "DiffModeMenu"] }), ChangesSurface = callable.parse(field(requireModule(changesIds.changes), "ChangesSurface"));
+      const changesIds = capability("changes"), ChangesSurface = callable.parse(field(requireModule(changesIds.changes), "ChangesSurface"));
       const owners = binding.entry.ancestors.filter((fiber) => fiber.type === ChangesSurface); if (owners.length !== 1) throw new Error("无法验证工作区 Diff 比较来源。");
       const owner = owners[0], ownerProps = z.object({ serverId: nonempty, workspaceId: nonempty, cwd: nonempty }).parse(owner.memoizedProps);
       if (ownerProps.serverId !== captured.workspace.serverId || ownerProps.cwd !== captured.workspace.root || scope({ ...captured.context, workspaceId: ownerProps.workspaceId }).workspaceId !== captured.workspace.workspaceId) throw new Error("工作区 Diff 来源已变化。");
@@ -584,14 +596,47 @@ export function resolveSemanticModuleIds(source: string, signatures: Record<stri
   return ids;
 }
 
+const LAZY_SOURCE_CHUNK = /\/(?:terminal|diff|pane|editor|changes)[^"'\\]*\.js$/i;
+export function extractLazySourceChunkUrls(source: string, base: URL): string[] {
+  const urls = new Set<string>();
+  for (const mapMatch of source.matchAll(/"paths":\{([^}]+)\}/g)) {
+    for (const pathMatch of mapMatch[1].matchAll(/"([^"]+\.js)"/g)) {
+      const candidate = pathMatch[1];
+      if (!LAZY_SOURCE_CHUNK.test(candidate)) continue;
+      try {
+        const url = new URL(candidate, base);
+        if (url.origin === base.origin && url.protocol === base.protocol) urls.add(url.href);
+      } catch {
+        continue;
+      }
+    }
+  }
+  return Array.from(urls);
+}
+
 export async function discoverSourceHost({ owner, signal }: { owner: InstallationOwner; signal: AbortSignal }): Promise<SourceHost> {
   const runtime = z.object({ __r: callable }).parse(globalThis), base = new URL(window.location.href);
-  const urls = Array.from(document.scripts).flatMap((script) => { if (!script.src) return []; const url = new URL(script.src, base); return url.origin === base.origin && url.protocol === base.protocol ? [url.href] : []; });
+  const urls = Array.from(new Set(Array.from(document.scripts).flatMap((script) => { if (!script.src) return []; const url = new URL(script.src, base); return url.origin === base.origin && url.protocol === base.protocol ? [url.href] : []; })));
+  const fetched = new Map<string, string>();
+  let mainUrl: string | null = null;
   for (const url of urls) {
     const response = await fetch(url, { signal }); if (!response.ok) continue;
-    const source = await response.text(); if (signal.aborted) throw new Error("注释插件已关闭。");
-    if (!source.includes("useWorkspaceLayoutStore")) continue;
-    return createSourceHost((id) => runtime.__r(id), source, owner);
+    const text = await response.text(); if (signal.aborted) throw new Error("注释插件已关闭。");
+    fetched.set(url, text);
+    if (!mainUrl && text.includes("useWorkspaceLayoutStore")) mainUrl = url;
   }
-  throw new Error("未找到工作区原文选择接口。");
+  if (!mainUrl) throw new Error("未找到工作区原文选择接口。");
+  const mainSource = fetched.get(mainUrl) ?? "";
+  const lazyUrls = extractLazySourceChunkUrls(mainSource, new URL(mainUrl)).filter((url) => !fetched.has(url));
+  const lazySources = await Promise.all(lazyUrls.map(async (url) => {
+    try {
+      const response = await fetch(url, { signal });
+      return response.ok ? await response.text() : "";
+    } catch {
+      return "";
+    }
+  }));
+  if (signal.aborted) throw new Error("注释插件已关闭。");
+  const combined = [mainSource, ...Array.from(fetched.entries()).filter(([url]) => url !== mainUrl).map(([, text]) => text), ...lazySources.filter(Boolean)].join("\n");
+  return createSourceHost((id) => runtime.__r(id), combined, owner);
 }
